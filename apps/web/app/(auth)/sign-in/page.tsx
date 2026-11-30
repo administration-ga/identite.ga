@@ -17,8 +17,12 @@ import { getLastAccount, initialsOf, type LastAccount } from "@/lib/citizen/last
 import { BIOMETRIC, biometricEnabledFor, isServerFailure, passkeyErrorMessage, passkeysSupported } from "@/lib/citizen/passkeys"
 import {
   authorizeAfterSignIn,
+  ExpiredAuthorizationRequestError,
   getProviderRedirect,
   hasAuthorizationRequest,
+  isReauthenticationRequest,
+  rememberAuthorizationRequest,
+  replayAuthorizationRequest,
   resumeFederatedSignIn,
 } from "@/lib/federated-sign-in"
 import { buildPostLoginRedirect, isFederatedSignIn } from "@/lib/oauth-flow"
@@ -75,6 +79,12 @@ function SignIn() {
     let cancelled = false
     setCheckingSession(true)
     setSessionError(false)
+    // Gardée pour l'onglet avant l'aller-retour au fournisseur : elle sert si
+    // la réauthentification expire (cf. replayAuthorizationRequest).
+    rememberAuthorizationRequest(
+      new URLSearchParams(authorizationParams),
+      window.sessionStorage,
+    )
     // Réutiliser la promesse évite deux autorisations en React StrictMode.
     if (sessionCheck.current?.query !== authorizationParams) {
       sessionCheck.current = {
@@ -178,8 +188,12 @@ function SignIn() {
       window.location.assign(url)
       return
     }
-    if (params.get("client_id") && params.get("code")) {
-      throw new Error("Missing OIDC reauthentication redirect")
+    if (isReauthenticationRequest(params)) {
+      // Le fournisseur n'a pas repris la demande : ses 10 minutes sont
+      // écoulées. On rejoue celle que l'application avait envoyée.
+      const url = await replayAuthorizationRequest(params, window.sessionStorage, authClient)
+      window.location.assign(url)
+      return
     }
     if (!isOAuthFlow) {
       router.push(redirectTo)
@@ -249,9 +263,9 @@ function SignIn() {
         return
       }
       await afterSignIn(res)
-    } catch {
+    } catch (err) {
       setPinSetupRequired(false)
-      setError("Connexion impossible pour le moment. Réessaie.")
+      setError(err instanceof ExpiredAuthorizationRequestError ? err.message : "Connexion impossible pour le moment. Réessaie.")
       setSubmitting(false)
     }
   }
@@ -311,8 +325,8 @@ function SignIn() {
         return
       }
       await afterSignIn(res)
-    } catch {
-      setError("Connexion impossible pour le moment. Réessaie.")
+    } catch (err) {
+      setError(err instanceof ExpiredAuthorizationRequestError ? err.message : "Connexion impossible pour le moment. Réessaie.")
       setSubmitting(false)
     }
   }

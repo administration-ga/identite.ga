@@ -17,7 +17,10 @@ import {
 import {
   authorizeAfterSignIn,
   authorizeFederatedSignIn,
+  ExpiredAuthorizationRequestError,
   getProviderRedirect,
+  rememberAuthorizationRequest,
+  replayAuthorizationRequest,
   resumeFederatedSignIn,
 } from "../apps/web/lib/federated-sign-in"
 
@@ -155,7 +158,24 @@ async function setup() {
       )
     }
   }
-  return { client, params, signIn, responses, expireSessionAge, database }
+  // Les 10 minutes du cookie signé `oidc_login_prompt` (maxAge 600 du
+  // fournisseur) sont écoulées : le client crossDomain ne le renvoie plus.
+  const expireLoginPrompt = () => {
+    const key = "better-auth_cookie"
+    const stored = JSON.parse(storage.get(key) ?? "{}")
+    expect(stored.oidc_login_prompt).toBeDefined()
+    stored.oidc_login_prompt.expires = new Date(Date.now() - 1_000).toISOString()
+    storage.set(key, JSON.stringify(stored))
+  }
+  return {
+    client,
+    params,
+    signIn,
+    responses,
+    expireSessionAge,
+    expireLoginPrompt,
+    database,
+  }
 }
 
 describe("contrat HTTP du fournisseur OIDC et du proxy web", () => {
@@ -210,6 +230,57 @@ describe("contrat HTTP du fournisseur OIDC et du proxy web", () => {
     const redirect = getProviderRedirect(signedIn)
     expect(redirect).not.toBeNull()
     expect(new URL(redirect!).origin).toBe(new URL(callback).origin)
+  })
+
+  // Incident du 30/11/2026 (admin.diaspora.ga) : session ouverte, prompt=login,
+  // PIN saisi plus de 10 minutes après l'arrivée. La session s'ouvre mais le
+  // fournisseur ne reprend plus la demande ; la page restait sur « Connexion
+  // impossible pour le moment », sans issue.
+  test("prompt=login, PIN saisi après les 10 minutes du fournisseur : la demande d'origine est rejouée et revient à l'application", async () => {
+    const { client, params, signIn, expireLoginPrompt } = await setup()
+    await signIn()
+    params.set("prompt", "login")
+    const tab = new Map<string, string>()
+    const store = {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => void tab.set(key, value),
+      removeItem: (key: string) => void tab.delete(key),
+    }
+    rememberAuthorizationRequest(params, store)
+    const challenge = new URL((await resumeFederatedSignIn(params, client))!)
+    expect(challenge.pathname).toBe("/sign-in")
+    expireLoginPrompt()
+    const signedIn = await signIn()
+    expect(signedIn.error).toBeNull()
+    // Sans le cookie, le fournisseur n'a rien à reprendre : c'est la page qui le fait.
+    expect(getProviderRedirect(signedIn)).toBeNull()
+    const url = new URL(
+      await replayAuthorizationRequest(challenge.searchParams, store, client),
+    )
+    expect(url.origin).toBe(new URL(callback).origin)
+    expect(url.searchParams.get("code")).toBeTruthy()
+    expect(url.searchParams.get("state")).toBe("fonction-publique")
+    // Usage unique : la demande gardée ne sert pas deux fois.
+    await expect(
+      replayAuthorizationRequest(challenge.searchParams, store, client),
+    ).rejects.toBeInstanceOf(ExpiredAuthorizationRequestError)
+  })
+
+  test("prompt=login expiré sans demande gardée (autre onglet) : refus explicite, jamais de rejeu à l'aveugle", async () => {
+    const { client, params, signIn, expireLoginPrompt } = await setup()
+    await signIn()
+    params.set("prompt", "login")
+    const challenge = new URL((await resumeFederatedSignIn(params, client))!)
+    expireLoginPrompt()
+    await signIn()
+    const emptyTab = {
+      getItem: () => null,
+      setItem: () => undefined,
+      removeItem: () => undefined,
+    }
+    await expect(
+      replayAuthorizationRequest(challenge.searchParams, emptyTab, client),
+    ).rejects.toBeInstanceOf(ExpiredAuthorizationRequestError)
   })
 
   test("les rejets 302 réels restent lisibles en JSON et ne deviennent pas un fetch HTML", async () => {
