@@ -3,7 +3,11 @@ import { describe, expect, test } from "bun:test"
 import {
   authorizeAfterSignIn,
   authorizeFederatedSignIn,
+  ExpiredAuthorizationRequestError,
   getProviderRedirect,
+  isReauthenticationRequest,
+  rememberAuthorizationRequest,
+  replayAuthorizationRequest,
   resumeFederatedSignIn,
   withSatisfiedLoginPrompt,
 } from "../apps/web/lib/federated-sign-in"
@@ -202,5 +206,91 @@ describe("reprise OIDC depuis le portail Identité.ga", () => {
       },
     })
     expect(new URL(calls[0]!, "https://identite.ga").searchParams.get("prompt")).toBe("login")
+  })
+})
+
+describe("demande d'origine gardée pour une réauthentification expirée", () => {
+  const tab = () => {
+    const items = new Map<string, string>()
+    return {
+      items,
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => void items.set(key, value),
+      removeItem: (key: string) => void items.delete(key),
+    }
+  }
+  // Adresse de la page de réauthentification posée par le fournisseur.
+  const reauth = (clientId = "administration-ga") =>
+    new URLSearchParams({
+      client_id: clientId,
+      code: "challenge-code",
+      state: "institution-fonction-publique",
+    })
+
+  test("la page du fournisseur se reconnaît à client_id + code sans response_type", () => {
+    expect(isReauthenticationRequest(reauth())).toBe(true)
+    expect(isReauthenticationRequest(params())).toBe(false)
+    expect(isReauthenticationRequest(new URLSearchParams({ client_id: "x" }))).toBe(false)
+  })
+
+  test("rejoue la demande d'origine, login satisfait par la saisie, une seule fois", async () => {
+    const store = tab()
+    const request = params()
+    request.set("prompt", "login consent")
+    rememberAuthorizationRequest(request, store)
+    const calls: string[] = []
+    const client = {
+      $fetch: async (path: string) => {
+        calls.push(path)
+        return providerResponse(callback)
+      },
+    }
+    expect(await replayAuthorizationRequest(reauth(), store, client)).toBe(callback)
+    const query = new URL(calls[0]!, "https://identite.ga").searchParams
+    // La saisie sur la page satisfait prompt=login : rejouer `login` redemanderait le PIN.
+    expect(query.get("prompt")).toBe("consent")
+    expect(query.get("redirect_uri")).toBe(params().get("redirect_uri"))
+    expect(query.get("code_challenge")).toBe(params().get("code_challenge"))
+    expect(store.items.size).toBe(0)
+    await expect(replayAuthorizationRequest(reauth(), store, client)).rejects.toBeInstanceOf(
+      ExpiredAuthorizationRequestError,
+    )
+  })
+
+  test("ne rejoue jamais la demande d'un autre client", async () => {
+    const store = tab()
+    rememberAuthorizationRequest(params(), store)
+    let called = false
+    const client = {
+      $fetch: async () => {
+        called = true
+        return providerResponse(callback)
+      },
+    }
+    await expect(
+      replayAuthorizationRequest(reauth("autre-application"), store, client),
+    ).rejects.toBeInstanceOf(ExpiredAuthorizationRequestError)
+    expect(called).toBe(false)
+  })
+
+  test("ne garde que de vraies demandes d'autorisation, et survit à un stockage refusé", async () => {
+    const store = tab()
+    rememberAuthorizationRequest(reauth(), store)
+    expect(store.items.size).toBe(0)
+    const refused = {
+      getItem: () => {
+        throw new Error("SecurityError")
+      },
+      setItem: () => {
+        throw new Error("SecurityError")
+      },
+      removeItem: () => {
+        throw new Error("SecurityError")
+      },
+    }
+    expect(() => rememberAuthorizationRequest(params(), refused)).not.toThrow()
+    await expect(
+      replayAuthorizationRequest(reauth(), refused, { $fetch: async () => providerResponse(callback) }),
+    ).rejects.toBeInstanceOf(ExpiredAuthorizationRequestError)
   })
 })

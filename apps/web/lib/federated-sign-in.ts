@@ -80,6 +80,91 @@ export async function authorizeAfterSignIn(
   return authorizeFederatedSignIn(withSatisfiedLoginPrompt(params), client)
 }
 
+/**
+ * Le fournisseur ne garde la demande d'une réauthentification (`prompt=login`,
+ * `max_age`) que 10 minutes, dans le cookie signé `oidc_login_prompt`. Passé ce
+ * délai, la saisie ouvre bien la session mais `/sign-in/pin` ne rend plus
+ * l'adresse de retour : la page restait sur « Connexion impossible », sans
+ * issue. La page garde donc elle-même, pour l'onglet, la demande d'origine
+ * reçue de l'application, et la rejoue si le fournisseur ne l'a pas reprise.
+ */
+export type AuthorizationRequestStore = Pick<
+  Storage,
+  "getItem" | "setItem" | "removeItem"
+>
+
+export class ExpiredAuthorizationRequestError extends Error {
+  constructor() {
+    super(
+      "Ta demande de connexion a expiré. Reviens sur l’application et relance « Se connecter avec IDN ».",
+    )
+    this.name = "ExpiredAuthorizationRequestError"
+  }
+}
+
+const storedRequestKey = (clientId: string, state: string | null) =>
+  `idn:oidc-request:${clientId}:${state ?? ""}`
+
+/** Page de réauthentification du fournisseur : `client_id` + `code`, sans `response_type`. */
+export function isReauthenticationRequest(params: URLSearchParams): boolean {
+  return Boolean(
+    params.get("client_id") &&
+      params.get("code") &&
+      !hasAuthorizationRequest(params),
+  )
+}
+
+/** À l'arrivée de la demande de l'application, avant tout aller-retour au fournisseur. */
+export function rememberAuthorizationRequest(
+  params: URLSearchParams,
+  store: AuthorizationRequestStore,
+): void {
+  if (!hasAuthorizationRequest(params)) return
+  try {
+    store.setItem(
+      storedRequestKey(params.get("client_id")!, params.get("state")),
+      params.toString(),
+    )
+  } catch {
+    // Stockage refusé (navigation privée stricte) : le rejeu sera impossible,
+    // la page dira alors de relancer depuis l'application.
+  }
+}
+
+/**
+ * Rejoue la demande d'origine avec la session qui vient d'être ouverte sur
+ * cette page. Le fournisseur revérifie tout (client, adresse de retour
+ * enregistrée, PKCE) ; seule la demande du même client et du même `state`
+ * est rejouée, une seule fois.
+ */
+export async function replayAuthorizationRequest(
+  reauthentication: URLSearchParams,
+  store: AuthorizationRequestStore,
+  client: Pick<FederatedAuthClient, "$fetch">,
+): Promise<string> {
+  const clientId = reauthentication.get("client_id")
+  if (!clientId || !isReauthenticationRequest(reauthentication)) {
+    throw new ExpiredAuthorizationRequestError()
+  }
+  const key = storedRequestKey(clientId, reauthentication.get("state"))
+  let stored: string | null = null
+  try {
+    stored = store.getItem(key)
+    store.removeItem(key)
+  } catch {
+    stored = null
+  }
+  const original = stored ? new URLSearchParams(stored) : null
+  if (
+    !original ||
+    !hasAuthorizationRequest(original) ||
+    original.get("client_id") !== clientId
+  ) {
+    throw new ExpiredAuthorizationRequestError()
+  }
+  return authorizeAfterSignIn(original, client)
+}
+
 export async function resumeFederatedSignIn(
   params: URLSearchParams,
   client: FederatedAuthClient,
