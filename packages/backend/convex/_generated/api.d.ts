@@ -21,6 +21,7 @@ import type * as _dev_repairEmbeddedSignupOrphans from "../_dev/repairEmbeddedSi
 import type * as _dev_resetIboiteAddresses from "../_dev/resetIboiteAddresses.js";
 import type * as _dev_seedAdminConsoleDemo from "../_dev/seedAdminConsoleDemo.js";
 import type * as _dev_seedControllerDemo from "../_dev/seedControllerDemo.js";
+import type * as _dev_seedFilmIdentity from "../_dev/seedFilmIdentity.js";
 import type * as account from "../account.js";
 import type * as activity from "../activity.js";
 import type * as admin_accountDevices from "../admin/accountDevices.js";
@@ -243,6 +244,7 @@ declare const fullApi: ApiFromModules<{
   "_dev/resetIboiteAddresses": typeof _dev_resetIboiteAddresses;
   "_dev/seedAdminConsoleDemo": typeof _dev_seedAdminConsoleDemo;
   "_dev/seedControllerDemo": typeof _dev_seedControllerDemo;
+  "_dev/seedFilmIdentity": typeof _dev_seedFilmIdentity;
   account: typeof account;
   activity: typeof activity;
   "admin/accountDevices": typeof admin_accountDevices;
